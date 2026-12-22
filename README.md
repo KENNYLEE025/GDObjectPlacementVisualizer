@@ -51,7 +51,7 @@ This tool now supports both:
 
 ### Option A — Direct level import
 Use **Import custom level** for:
-- `.gmd`, `.txt`, `.xml`, `.json`, `.html`
+- `.gdlvl`, `.gmd`, `.txt`, `.xml`, `.json`, `.html`
 
 Then click **Load Level**.
 
@@ -99,6 +99,7 @@ After parsing:
 ### Level Map Import
 | Format | Purpose |
 |---|---|
+| `.gdlvl` | **NEW** Geometry Dash level data (from update 2.2091)|
 | `.gmd` | Geometry Dash level data |
 | `.txt` | Raw decoded level string |
 | `.xml` | XML-compatible level source |
