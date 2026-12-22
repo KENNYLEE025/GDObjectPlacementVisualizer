@@ -245,10 +245,10 @@
 <body>
     <h1>Geometry Dash Object Placement Map</h1>
     <p class="note">
-        This is a local spatial debug viewer for Geometry Dash custom level data. Import a full <code>.gmd</code>-style text/XML file, a raw decoded level string, or a text file containing the level data. The viewer extracts placed objects using GD object keys: <code>1 = object ID</code>, <code>2 = X</code>, and <code>3 = Y</code>. Grid lines are every 30 GD units.
+        This is a local spatial debug viewer for Geometry Dash custom level data. Import an official <code>.gdlvl</code> export, a GDShare <code>.gmd</code> file, XML/plist, or a raw or compressed level string. The viewer extracts placed objects using GD object keys: <code>1 = object ID</code>, <code>2 = X</code>, and <code>3 = Y</code>. Grid lines are every 30 GD units.
     </p>
     <div class="controls">
-        <label>Import custom level: <input id="levelFile" type="file" accept=".gmd,.txt,.xml,.json,.html"></label>
+        <label>Import custom level: <input id="levelFile" type="file" accept=".gdlvl,.gmd,.txt,.xml,.plist,.json,.html,.gz"></label>
         <button onclick="loadSelectedFile()">Load Level</button>
         <button onclick="loadSampleEmbeddedLevel()">Reload Current</button>
         <br><br>
@@ -442,7 +442,7 @@
         }
 
         function parsePairSegment(segment) {
-            const parts = segment.split(',').map(p => p.trim()).filter(p => p.length > 0);
+            const parts = segment.split(',').map(p => p.trim());
             const d = {};
             for (let i = 0; i + 1 < parts.length; i += 2) {
                 const key = parts[i];
@@ -475,6 +475,7 @@
                 const d = parsePairSegment(segment);
 
                 if (d["1"] === undefined || d["2"] === undefined || d["3"] === undefined) continue;
+                if (firstValue(d["1"]) === "" || firstValue(d["2"]) === "" || firstValue(d["3"]) === "") continue;
 
                 const objectId = Number(firstValue(d["1"]));
                 const x = Number(firstValue(d["2"]));
@@ -555,25 +556,60 @@
             return Math.max(...levelObjects.map(obj => obj.x)) + GD_UNITS_PER_TILE;
         }
 
-        function extractK4Base64(text) {
-            // Supports the XML-like save structure:
-            // <k>k4</k><s>H4sI...</s>
-            let match = text.match(/<k>\s*k4\s*<\/k>\s*<s>([\s\S]*?)<\/s>/i);
-            if (match) return match[1].trim();
+        function cleanImportedText(text) {
+            return String(text || "").replace(/^\uFEFF/, "").replace(/\0+$/, "").trim();
+        }
 
-            // Also support JSON-like exports if someone stores "k4": "..."
-            match = text.match(/["']k4["']\s*:\s*["']([^"']+)["']/i);
-            if (match) return match[1].trim();
+        function looksLikeLevelString(text) {
+            return /^(?:k[A-Za-z]\d+|\d+)\s*,/.test(text);
+        }
 
-            return null;
+        function isGzipBytes(bytes) {
+            return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+        }
+
+        function extractLevelDataFromXml(text) {
+            const parser = new DOMParser();
+            let doc = parser.parseFromString(text, "application/xml");
+            // Older tools may export just the level's key/value pairs.
+            if (doc.querySelector("parsererror") && /^<(?:k|key)>/.test(text)) {
+                doc = parser.parseFromString(`<dict>${text}</dict>`, "application/xml");
+            }
+            if (doc.querySelector("parsererror")) {
+                throw new Error("Could not parse the level XML/plist.");
+            }
+
+            // Support both GD's abbreviated tags and standard plist tags,
+            // including a level dictionary nested inside a root dictionary.
+            const matches = [];
+            for (const dict of doc.querySelectorAll("d, dict")) {
+                const k4 = getDictValueElement(dict, "k4");
+                if (k4) matches.push({ dict, k4 });
+            }
+
+            if (matches.length > 1) {
+                throw new Error("Multiple levels found. Use the Created Levels importer for CCLocalLevels.dat.");
+            }
+            if (matches.length === 0) {
+                throw new Error("No k4 level data found in the XML/plist.");
+            }
+
+            const { dict, k4 } = matches[0];
+            const song = getDictValueElement(dict, "k8");
+            return {
+                rawLevelData: k4.textContent,
+                fallbackMusicID: song ? song.textContent : 0
+            };
         }
 
         function base64ToBytes(base64) {
             let cleaned = String(base64 || "")
                 .replace(/-/g, '+')
                 .replace(/_/g, '/')
-                .replace(/\s+/g, '')
-                .replace(/[^A-Za-z0-9+/=]/g, '');
+                .replace(/\s+/g, '');
+            if (!/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned) || !cleaned) {
+                throw new Error("Invalid Base64 level data.");
+            }
             cleaned += '='.repeat((4 - (cleaned.length % 4)) % 4);
             const binary = atob(cleaned);
             const bytes = new Uint8Array(binary.length);
@@ -583,7 +619,7 @@
 
         async function ungzipBytes(bytes) {
             if (!('DecompressionStream' in window)) {
-                throw new Error("This browser does not support DecompressionStream. Import a raw decoded level string instead, or use Chrome/Edge.");
+                throw new Error("This browser does not support DecompressionStream. Use a current version of Chrome, Edge, Firefox, or Safari.");
             }
 
             const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -591,23 +627,46 @@
             return new TextDecoder().decode(buffer);
         }
 
-        async function getLevelStringFromImportedText(text) {
-            const trimmed = text.trim();
+        async function getLevelDataFromImportedText(text) {
+            let trimmed = cleanImportedText(text);
+            if (!trimmed) throw new Error("The selected level file is empty.");
 
-            // JSON array from a previously parsed object export is not level-string data.
+            // Official .gdlvl: Base64(Gzip(XML/plist)).
+            // A standalone compressed level string uses the same outer encoding,
+            // but expands directly into comma/semicolon-delimited level data.
+            if (!trimmed.startsWith('<') && !trimmed.startsWith('{') &&
+                !trimmed.startsWith('[') && !looksLikeLevelString(trimmed)) {
+                const bytes = base64ToBytes(trimmed);
+                if (isGzipBytes(bytes)) {
+                    setStatus("Decoding compressed level file...");
+                    trimmed = cleanImportedText(await ungzipBytes(bytes));
+                } else {
+                    trimmed = cleanImportedText(new TextDecoder().decode(bytes));
+                }
+            }
+
             if (trimmed.startsWith('[')) {
-                throw new Error("JSON object arrays are not supported yet. Import the original .gmd/.txt level data instead.");
+                throw new Error("JSON object arrays are not supported. Import the original .gdlvl, .gmd, or raw level data.");
             }
 
-            const k4 = extractK4Base64(trimmed);
-            if (k4) {
-                setStatus("Found k4 data. Decoding gzip/base64...");
-                const bytes = base64ToBytes(k4);
-                return await ungzipBytes(bytes);
+            let data;
+            if (trimmed.startsWith('<')) {
+                data = extractLevelDataFromXml(trimmed);
+            } else if (trimmed.startsWith('{')) {
+                // Preserve support for JSON-like k4 exports.
+                const match = trimmed.match(/["']k4["']\s*:\s*["']([^"']+)["']/i);
+                if (!match) throw new Error("No k4 level data found in the JSON export.");
+                data = { rawLevelData: match[1], fallbackMusicID: 0 };
+            } else if (looksLikeLevelString(trimmed)) {
+                return { levelString: trimmed, fallbackMusicID: 0 };
+            } else {
+                throw new Error("Unrecognized level format. Expected .gdlvl, .gmd, XML/plist, or a level string.");
             }
 
-            // If no k4 is found, assume this is already a raw decoded level string.
-            return trimmed;
+            setStatus("Found k4 data. Decoding level objects...");
+            const levelString = await decodeLevelDataString(data.rawLevelData);
+            if (!levelString) throw new Error("The k4 level data is empty.");
+            return { levelString, fallbackMusicID: data.fallbackMusicID };
         }
 
         function colorForId(objectId) {
@@ -896,14 +955,14 @@
         }
 
         async function loadLevelFromText(text, label = "Imported level") {
-            const levelString = await getLevelStringFromImportedText(text);
+            const { levelString, fallbackMusicID } = await getLevelDataFromImportedText(text);
             const parsed = parseObjectsFromLevelString(levelString);
 
             if (parsed.length === 0) {
                 throw new Error("No placed objects found. Expected GD object keys 1, 2, and 3 in the level data.");
             }
 
-            renderLevel(parsed, label, parseLevelMetadataFromLevelString(levelString));
+            renderLevel(parsed, label, parseLevelMetadataFromLevelString(levelString, fallbackMusicID));
         }
 
 
@@ -1073,16 +1132,19 @@
         }
 
         async function decodeLevelDataString(rawLevelData) {
-            const raw = String(rawLevelData || "").trim();
+            const raw = cleanImportedText(rawLevelData);
             if (!raw) return "";
-            if (raw.includes(";") && raw.includes("1,")) return raw;
+            if (looksLikeLevelString(raw)) return raw;
 
             const levelBytes = base64ToBytes(raw);
-            try {
-                return await ungzipBytes(levelBytes);
-            } catch (err) {
-                return new TextDecoder().decode(levelBytes);
+            const decoded = isGzipBytes(levelBytes)
+                ? await ungzipBytes(levelBytes)
+                : new TextDecoder().decode(levelBytes);
+            const levelString = cleanImportedText(decoded);
+            if (!looksLikeLevelString(levelString)) {
+                throw new Error("Decoded k4 data is not a recognized level string.");
             }
+            return levelString;
         }
 
         function countPlacedObjectsInLevelString(levelString) {
@@ -1304,7 +1366,7 @@
         }
 
 
-        function loadSelectedFile() {
+        async function loadSelectedFile() {
             const input = document.getElementById('levelFile');
             const file = input.files && input.files[0];
 
@@ -1313,17 +1375,17 @@
                 return;
             }
 
-            const reader = new FileReader();
-            reader.onload = async () => {
-                try {
-                    await loadLevelFromText(String(reader.result), file.name);
-                } catch (err) {
-                    console.error(err);
-                    setStatus("Could not load file: " + err.message);
-                }
-            };
-            reader.onerror = () => setStatus("Could not read file.");
-            reader.readAsText(file);
+            setStatus(`Loading ${file.name}...`);
+            try {
+                const bytes = new Uint8Array(await file.arrayBuffer());
+                const text = isGzipBytes(bytes)
+                    ? await ungzipBytes(bytes)
+                    : new TextDecoder().decode(bytes);
+                await loadLevelFromText(text, file.name);
+            } catch (err) {
+                console.error(err);
+                setStatus("Could not load file: " + err.message);
+            }
         }
 
         async function loadSampleEmbeddedLevel() {
